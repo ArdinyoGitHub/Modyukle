@@ -43,13 +43,13 @@ Project IDs are stored in `yukleyici/modlar/<project>/ayarlar.properties` (creat
 `python3 yukleyici/modyukle_gui.py` — pick a game and a source (ready `.jar` or build from a workspace), choose platforms, edit changelog / settings / descriptions, and run (with dry-run option). Settings (⚙, Ctrl+,) hold the language (English default, Turkish available), API keys and GitHub login/logout.
 
 ## MCP server (AI agents)
-`yukleyici/modyukle_mcp.py` is a stdio MCP server (standard library only, no extra packages) so an AI agent can use Modyukle.
+`yukleyici/modyukle_mcp.py` is a stdio MCP server (standard library + the optional `keyring` package) so an AI agent can use Modyukle.
 
 Tools: `status` (keys/GitHub login), `list_projects`, `get_project`, `jar_info`, `find_jars`, `set_changelog`, `set_description`, `set_setting`, `upload`, `update_github_readme`, `update_nexus_page`, `push_source`.
 
 - Everything that touches a website is a **dry run unless `dry_run=false`** is passed.
 - modyukle's questions (CurseForge ID, Nexus page address, "submit for review?") are answered from the `answers` list in order. If it runs out, the run stops cleanly and returns `pending_question`; call again with the answer appended.
-- Keys come from the environment or fish universal variables, same as the CLI/GUI.
+- Keys come from the same store as the CLI/GUI. Key values never appear in tool results (they are masked as `***`); the agent never needs to see a key.
 
 Hermes: `hermes mcp add modyukle --command /usr/bin/python3 --args /path/to/yukleyici/modyukle_mcp.py`, then `hermes config set mcp_servers.modyukle.timeout 1800` (uploads can take longer than the default 300 s).
 Other clients (Claude Desktop, etc.):
@@ -65,10 +65,19 @@ Other clients (Claude Desktop, etc.):
 | `NEXUS_TOKEN` | Nexus Mods → API access | – |
 | GitHub | `gh auth login` is enough | – |
 
-```fish
-set -Ux CURSEFORGE_TOKEN ...
-set -Ux MODRINTH_TOKEN ...
-```
+Enter them in the GUI (**Settings → API keys**) or in a terminal with `modyukle anahtar MODRINTH_TOKEN` (the key is typed hidden, never on the command line). `modyukle anahtar` shows which keys are set (masked) and where they are kept.
+
+Keys are stored in the system keyring (KWallet or GNOME Keyring) through the Python [`keyring`](https://pypi.org/project/keyring/) package (`pip install keyring`, Arch: `python-keyring`). Without a keyring they go to an owner-only file (`~/.config/modyukle/keys.json`), which is **not encrypted** — the GUI warns about this. An environment variable with the same name overrides the stored key (CI). Keys saved by older versions as fish universal variables are moved into the keyring automatically and removed from fish.
+
+## Security
+Modyukle handles other people's API keys, so:
+- Keys are never exported to the shell, never put on a command line (visible in `ps`) and never printed; GUI and MCP output masks every known key value (line by line, before anything is shortened).
+- Keys are only sent to their own service: HTTP redirects do not carry them, and `NEXUS_API_BASE` (tests) accepts only a local server.
+- modyukle does not put keys into its own environment. Gradle gets only the key of the platform it uploads to (a dry run gets none); `gh`, `git`, `fish` and workspace builds run without any key.
+- Gradle runs with a temporary, owner-only project cache (Gradle would otherwise keep the keys in plain text under `.gradle/`) and without a lingering daemon. The cache lives in `$XDG_RUNTIME_DIR/modyukle` (in memory, per user) and is deleted at the end, also when the run is stopped (SIGTERM, GUI Stop, closing the GUI); if modyukle is killed outright, Gradle stops with it and the next run removes the leftover cache.
+- Source pushes go to **public** repos: the folder must be a mod workspace (`build.gradle` + `src/`, never the home folder), key/credential files (`.env`, `*.p12`, `*.jks`, SSH keys, …) are never pushed, and every file is scanned for saved keys and token patterns — one hit stops the whole run, dry runs included.
+- Values in `ayarlar.properties` are format-checked before they reach `gh`, `git` or an API URL (answers to questions are checked immediately), and the file may only contain plain ASCII `key=value` lines so that Gradle (Java) reads exactly what Modyukle checked.
+- Gradle wrapper and distribution are pinned by SHA-256, and the publishing plugin with its dependencies by `gradle/verification-metadata.xml` (regenerate it with `./gradlew --write-verification-metadata sha256 help -Pmod=ornek -Pjar=x -Pad=x -Psurum=1 -Pmc=1 -Pyukleyici_turu=neoforge` after changing the plugin version).
 
 ## For every release
 1. Bump the version in MCreator (Workspace settings; `1.0.1-alpha`, `-beta` for pre-releases).

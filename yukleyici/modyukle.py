@@ -13,6 +13,11 @@ modyukle sayfa <proje> [--prova] [--evet]
     aciklamalar/<proje>.txt (Markdown) dosyasını Nexus BBCode'una çevirip Nexus mod sayfasının kısa + tam açıklamasını
     günceller. --prova: yalnızca önizleme. --evet: onay sormadan gönder.
 
+modyukle anahtar [MODRINTH_TOKEN|CURSEFORGE_TOKEN|NEXUS_TOKEN] [--sil]
+    API anahtarını gizli olarak sorar ve sistemin anahtar kasasına kaydeder (kasa yoksa yalnızca senin okuyabildiğin,
+    şifresiz bir dosyaya). Ad verilmezse hangi anahtarların kayıtlı olduğunu (maskeli) gösterir. --sil: anahtarı siler.
+--kaynak ile gönderilen kaynak kodda kayıtlı bir anahtar ya da token kalıbı bulunursa hiçbir şey gönderilmez.
+
 Proje yoksa oluşturur (Modrinth: taslak, GitHub: repo). Varsa yenisini oluşturmaz, sadece sürüm yükler.
 CurseForge'da proje API ile oluşturulamaz: sitede açıp ID'sini bir kez girmen gerekir.
 Nexus Mods: mod sayfasını sitede sen açarsın; sayfanın adresini (nexusmods.com/minecraft/mods/123) bir kez girersin,
@@ -29,10 +34,13 @@ varsayılan client_and_server) ve proje taslaksa incelemeye göndermek istenip i
 Ortam değerleri: client_and_server, client_only, client_only_server_optional, server_only,
                  server_only_client_optional, singleplayer_only, dedicated_server_only, client_or_server
 """
-import base64, hashlib, json, os, re, subprocess, sys, time, tomllib, urllib.request, urllib.error, uuid, zipfile
+import base64, fnmatch, hashlib, json, os, re, subprocess, sys, tempfile, time, tomllib, uuid, zipfile
+import urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
 DIZIN = Path(__file__).resolve().parent
+sys.path.insert(0, str(DIZIN))
+import anahtarlar  # noqa: E402  (API keys: OS keyring / fallback file)
 UA = "ArdinyoGitHub/mod-yukleyici/1.0"
 MR = "https://api.modrinth.com/v2"
 PLATFORMLAR = ["modrinth", "github", "curseforge", "nexus"]
@@ -55,6 +63,17 @@ def hata(msg):
     sys.exit(1)
 
 
+_anahtar_onbellek = {}
+
+
+def anahtar(ad):
+    """API anahtarı (ortam değişkeni ya da kasa). Bu sürecin ortamına HİÇ yazılmaz: yalnızca ona ihtiyacı olan
+    alt sürece (Gradle) açıkça verilir; gh, git, fish anahtarsız çalışır."""
+    if ad not in _anahtar_onbellek:
+        _anahtar_onbellek[ad] = anahtarlar.oku(ad)
+    return _anahtar_onbellek[ad]
+
+
 def sor(soru, varsayilan=""):
     if os.environ.get("MODYUKLE_GUI"):
         # GUI (modyukle_gui.py) bu satırı yakalayıp pencere açar, cevabı stdin'e tek satır yazar.
@@ -71,10 +90,16 @@ def sor(soru, varsayilan=""):
 
 
 # ---------- ayarlar.properties (basit, yorumları korur) ----------
+def _satirlar(metin):
+    # Yalnızca \n ile böl: splitlines() \u2028, \x85 gibi karakterlerde de bölerdi ve Java (build.gradle) dosyayı
+    # Python'dan farklı okurdu.
+    return [s.rstrip("\r") for s in metin.split("\n")]
+
+
 def ayar_oku(yol):
     d = {}
     if yol.exists():
-        for satir in yol.read_text("utf-8").splitlines():
+        for satir in _satirlar(yol.read_text("utf-8")):
             if "=" in satir and not satir.lstrip().startswith("#"):
                 k, v = satir.split("=", 1)
                 d[k.strip()] = v.strip()
@@ -82,7 +107,9 @@ def ayar_oku(yol):
 
 
 def ayar_yaz(yol, d):
-    satirlar = yol.read_text("utf-8").splitlines() if yol.exists() else []
+    satirlar = _satirlar(yol.read_text("utf-8")) if yol.exists() else []
+    while satirlar and not satirlar[-1]:
+        satirlar.pop()
     kalan = dict(d)
     for i, s in enumerate(satirlar):
         if "=" in s and not s.lstrip().startswith("#"):
@@ -91,6 +118,64 @@ def ayar_yaz(yol, d):
                 satirlar[i] = f"{k}={kalan.pop(k)}"
     satirlar += [f"{k}={v}" for k, v in kalan.items()]
     yol.write_text("\n".join(satirlar) + "\n", "utf-8")
+
+
+# Değerler komutlara ve adreslere girer: biçimleri sıkı denetlenir (ör. "-" ile başlayan repo adı gh'ye seçenek olurdu).
+_BAGIMLILIK = r"[A-Za-z0-9_., -]{0,500}"
+AYAR_KURALLARI = {
+    "modrinth_id": r"[A-Za-z0-9]{1,16}",
+    "curseforge_id": r"[0-9]{1,10}",
+    "github_repo": r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.\.?$)[A-Za-z0-9._-]{1,100}",
+    "github_dal": r"(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._/-]{0,99}",
+    "ortam": r"[a-z_]{1,40}",
+    "gerekli": _BAGIMLILIK, "istege_bagli": _BAGIMLILIK,
+    "gerekli_curseforge": _BAGIMLILIK, "istege_bagli_curseforge": _BAGIMLILIK,
+    "nexus_oyun": r"[a-z0-9_-]{1,50}",
+    "nexus_mod": r"[0-9]{1,10}",
+    "nexus_file_id": r"[0-9]{1,12}",
+    "nexus_dosya_adi": r"[ -\[\]-~]{1,100}",   # yazdırılabilir ASCII, ters bölü yok
+    "nexus_kategori": r"[a-z_]{1,30}",
+    "nexus_surum_guncelle": r"true|false",
+    "nexus_eskiyi_arsivle": r"true|false",
+    "mc_surumu": r"[0-9][0-9.]{0,20}",
+}
+
+
+def ayar_sorunlari(ayar):
+    return [f"{k}={v!r}" for k, v in ayar.items() if v and k in AYAR_KURALLARI and not re.fullmatch(AYAR_KURALLARI[k], v)]
+
+
+def ayar_dosyasi_sorunlari(yol):
+    """build.gradle dosyayı java.util.Properties ile okur: Python'un gördüğünden farklı bir şey görmesin diye
+    yalnızca düz `anahtar=değer` satırlarına izin verilir (ters bölü, ':'/boşluk ayırıcı, devam satırı yok)."""
+    if not yol.exists():
+        return []
+    sorunlar = []
+    for no, satir in enumerate(_satirlar(yol.read_text("utf-8")), 1):
+        # Ham satır denetlenir (strip yok): Python'un sildiği ama Java'nın koruduğu karakterler (sondaki \t, \x1c…)
+        # ya da '=' çevresindeki boşluklar iki tarafın farklı değer görmesine yol açardı.
+        if re.search(r"[\x00-\x1f\x7f]", satir):
+            sorunlar.append(t(f"satır {no} (kontrol karakteri)", f"line {no} (control character)"))
+            continue
+        s = satir.lstrip(" ")
+        if not s or s.startswith(("#", "!")):   # boş satır ya da yorum (Java'da da; yorum satırı devam etmez)
+            continue
+        if "\\" in s or not s.isascii() or not re.fullmatch(r"[A-Za-z0-9_.]+=(?:[!-~](?:[ -~]*[!-~])?)?", s):
+            sorunlar.append(t(f"satır {no}", f"line {no}"))
+    return sorunlar
+
+
+def ayar_dosyasi_dogrula(yol):
+    sorunlar = ayar_dosyasi_sorunlari(yol)
+    if sorunlar:
+        hata(t(f"{yol}: yalnızca düz 'anahtar=değer' satırları olabilir (ters bölü, ':' ayırıcı, ASCII dışı yok): {', '.join(sorunlar)}",
+               f"{yol}: only plain 'key=value' lines are allowed (no backslash, ':' separator or non-ASCII): {', '.join(sorunlar)}"))
+
+
+def ayar_dogrula(ayar, yol=""):
+    sorunlar = ayar_sorunlari(ayar)
+    if sorunlar:
+        hata(t(f"Geçersiz ayar {yol}: {', '.join(sorunlar)}", f"Invalid setting {yol}: {', '.join(sorunlar)}"))
 
 
 # ---------- jar bilgileri ----------
@@ -134,9 +219,10 @@ def jar_bilgisi(jar):
 # ---------- Modrinth ----------
 def mr_istek(yol, yontem="GET", veri=None, basliklar=None, yetkili=True, api=MR):
     h = {"User-Agent": UA, **(basliklar or {})}
-    if yetkili and os.environ.get("MODRINTH_TOKEN"):
-        h["Authorization"] = os.environ["MODRINTH_TOKEN"]
     req = urllib.request.Request(api + yol, data=veri, method=yontem, headers=h)
+    if yetkili and anahtar("MODRINTH_TOKEN"):
+        # "unredirected": urllib does not copy it to a redirect target (another host / plain http)
+        req.add_unredirected_header("Authorization", anahtar("MODRINTH_TOKEN"))
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             return r.status, json.loads(r.read() or b"null")
@@ -168,7 +254,7 @@ def mr_proje_hazirla(proje, slug, bilgi, ayar, prova=False):
     if prova:
         print(t(f"  (prova) Modrinth'te '{slug}' yok, gerçek çalıştırmada taslak proje oluşturulacak.", f"  (dry run) '{slug}' not on Modrinth; a draft project will be created on a real run."))
         return ""
-    if not os.environ.get("MODRINTH_TOKEN"):
+    if not anahtar("MODRINTH_TOKEN"):
         hata(t("MODRINTH_TOKEN tanımlı değil", "MODRINTH_TOKEN is not set"))
     print(t(f"  Modrinth'te '{slug}' yok, taslak proje oluşturulacak.", f"  '{slug}' not on Modrinth, creating a draft project."))
     kisa, govde_metni = "", ""
@@ -273,8 +359,13 @@ def mr_bagimliliklari_dogrula(modidler):
 
 
 # ---------- GitHub ----------
+def alt_ortam():
+    """Environment for gh/git: without the Modrinth/CurseForge/Nexus keys (they do not need them)."""
+    return anahtarlar.temiz_ortam(github=True)
+
+
 def gh(*args, sessiz=True):
-    return subprocess.run(["gh", *args], capture_output=sessiz, text=True)
+    return subprocess.run(["gh", *args], capture_output=sessiz, text=True, env=alt_ortam())
 
 
 KAYNAK_ATLA_DIZIN = {".git", "build", ".gradle", "run", "runs", "out", ".idea", ".vscode", ".mcreator", "__pycache__", "node_modules", "logs", "MCreator", "bin", ".settings", ".eclipse"}
@@ -282,16 +373,49 @@ KAYNAK_ATLA_DOSYA = {".classpath", ".project", ".directory", ".DS_Store", "Thumb
 KAYNAK_ATLA_UZANTI = (".jar", ".class", ".log", ".bak_mcreator_credit", ".bak")
 KAYNAK_KOK_RESIM = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".psd", ".kra", ".xcf")  # kökteki referans/taslak resimler
 KAYNAK_TOPLAM_SINIRI = 200 * 1024 * 1024
-KAYNAK_HARIC = set()  # --haric=klasor1,klasor2 (üst düzey klasör adları)
+KAYNAK_HARIC = set()  # --haric=klasor,yol/dosya (çalışma alanına göre klasör ya da dosya yolları)
+# Kaynak kod HERKESE AÇIK repoya gider: anahtar/kimlik dosyaları hiçbir zaman gönderilmez (dosya adına göre).
+KAYNAK_GIZLI_DOSYA = (".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kdbx", "*.kwl",
+                      "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".netrc", "_netrc", ".npmrc", ".pypirc",
+                      ".git-credentials", "fish_variables", "local.properties", "credentials.json",
+                      "client_secret*.json", "service-account*.json", "keys.json", "*.gpg", "secring.*", "*.kbx",
+                      "pubring.kbx", "trustdb.gpg")
+# İçerikte bunlar bulunursa gönderim tamamen durur (değer asla yazdırılmaz).
+GIZLI_KALIPLAR = [
+    ("Modrinth token", re.compile(rb"mrp_[A-Za-z0-9]{30,}")),
+    ("GitHub token", re.compile(rb"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})")),
+    ("private key", re.compile(rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")),
+    ("CurseForge API key", re.compile(rb"\$2a\$10\$[A-Za-z0-9./]{53}")),
+    ("GitLab token", re.compile(rb"\bglpat-[A-Za-z0-9_-]{20,}")),
+    ("Discord webhook", re.compile(rb"discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]{30,}")),
+    ("AWS access key", re.compile(rb"\bAKIA[0-9A-Z]{16}\b")),
+    ("token/API key setting", re.compile(rb"(?i)(?:curseforge|modrinth|nexus|github|gh|cf|mr)[_.-]?(?:api[_.-]?)?"
+                                         rb"(?:token|key|secret)[\"']?\s*[=:]\s*[\"']?[A-Za-z0-9_\-]{16,}")),
+]
+# Gradle ayar dosyalarında parola (ör. signing.password=...) — yalnızca bu dosyalarda aranır (dil dosyalarında
+# "password" kelimesi normal metin olabilir).
+GIZLI_PAROLA = re.compile(rb"(?im)^\s*[A-Za-z0-9_.]*(?:password|passwd|passphrase)\s*[=:]\s*[^\s$]\S{3,}")
+GIZLI_PAROLA_DOSYA = (".properties", ".env", ".ini", ".cfg")   # düz anahtar=değer dosyaları
+GIZLI_TARAMA_SINIRI = 5 * 1024 * 1024   # bundan büyük dosyalarda yalnızca kayıtlı anahtarların kendisi aranır
 
 
-def kaynak_dosyalari(kok):
-    """Kaynak koddan GitHub'a gidecek dosyalar (derleme çıktıları, IDE dosyaları, yedekler ve kökteki resimler hariç)."""
+def _haric_mi(goreli):
+    yol = goreli.as_posix()
+    return any(yol == h or yol.startswith(h + "/") for h in KAYNAK_HARIC)
+
+
+def kaynak_dosyalari(kok, gizli_atlanan=None):
+    """Kaynak koddan GitHub'a gidecek dosyalar (derleme çıktıları, IDE dosyaları, yedekler, kökteki resimler ve
+    anahtar/kimlik dosyaları hariç). Adı yüzünden atlanan gizli dosyalar gizli_atlanan listesine eklenir."""
     for yol in sorted(kok.rglob("*")):
         goreli = yol.relative_to(kok)
-        if not yol.is_file() or yol.is_symlink() or KAYNAK_ATLA_DIZIN & set(goreli.parts[:-1]) or goreli.parts[0] in KAYNAK_HARIC:
+        if not yol.is_file() or yol.is_symlink() or KAYNAK_ATLA_DIZIN & set(goreli.parts[:-1]) or _haric_mi(goreli):
             continue
         if yol.name in KAYNAK_ATLA_DOSYA or (len(goreli.parts) == 1 and yol.suffix.lower() in KAYNAK_KOK_RESIM):
+            continue
+        if any(fnmatch.fnmatch(yol.name.lower(), k) for k in KAYNAK_GIZLI_DOSYA):
+            if gizli_atlanan is not None:
+                gizli_atlanan.append(goreli)
             continue
         if yol.name.endswith(KAYNAK_ATLA_UZANTI) and goreli.as_posix() != "gradle/wrapper/gradle-wrapper.jar":
             continue
@@ -300,10 +424,74 @@ def kaynak_dosyalari(kok):
         yield goreli
 
 
-def gh_kaynak_yukle(repo, kaynak, surum, dal, prova, mesaj=None):
+def kaynak_dizini_sorunu(ws):
+    """Çalışma alanı bir mod projesine benzemiyorsa sebebini döner (ör. ev klasörünün herkese açık repoya gitmesini önler)."""
+    ws = Path(ws).expanduser().resolve()
+    if not ws.is_dir():
+        return t(f"Klasör yok: {ws}", f"Folder not found: {ws}")
+    ev = Path.home().resolve()
+    if ws == ev or ws in ev.parents or ws == Path(ws.anchor):
+        return t(f"{ws} ev klasörü ya da onun üstü; kaynak olarak yalnızca modun çalışma alanı verilebilir.",
+                 f"{ws} is your home folder or above it; only the mod's workspace can be used as source.")
+    gradle = any((ws / a).is_file() for a in ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"))
+    if not gradle or not (ws / "src").is_dir():
+        return t(f"{ws} bir mod çalışma alanına benzemiyor (build.gradle ve src/ klasörü olmalı).",
+                 f"{ws} does not look like a mod workspace (it needs build.gradle and a src/ folder).")
+    return None
+
+
+def kaynak_gizli_tara(kok, dosyalar):
+    """Gizli bilgi içeren dosyalar: [(yol, satır, ne)]. Bulunan değerin kendisi hiçbir zaman döndürülmez."""
+    bilinen = [d.encode() for d in anahtarlar.gizli_degerler()]
+    bulunan = []
+    for g in dosyalar:
+        try:
+            veri = (kok / g).read_bytes()
+        except OSError:      # taranamayan dosya gönderilmez: durdur
+            bulunan.append((g.as_posix(), 0, t("okunamadı, taranamadı", "unreadable, could not be scanned")))
+            continue
+        konum = next(((veri.find(d), t("kayıtlı API anahtarın", "one of your saved API keys")) for d in bilinen if d in veri), None)
+        if veri[:2] in (b"\xff\xfe", b"\xfe\xff"):   # UTF-16 metin: kalıplar UTF-8 görünümünde aranır
+            try:
+                veri = veri.decode("utf-16").encode("utf-8")
+            except UnicodeDecodeError:
+                pass
+            konum = konum or next(((veri.find(d), t("kayıtlı API anahtarın", "one of your saved API keys"))
+                                   for d in bilinen if d in veri), None)
+        if konum is None and len(veri) <= GIZLI_TARAMA_SINIRI:
+            konum = next(((m.start(), ad) for ad, k in GIZLI_KALIPLAR if (m := k.search(veri))), None)
+            if konum is None and g.name.lower().endswith(GIZLI_PAROLA_DOSYA) and (m := GIZLI_PAROLA.search(veri)):
+                konum = (m.start(), t("parola ayarı", "password setting"))
+        if konum:
+            bulunan.append((g.as_posix(), veri.count(b"\n", 0, konum[0]) + 1, konum[1]))
+    return bulunan
+
+
+def kaynak_kontrol(kaynak):
+    """Gönderilecek dosya listesi; çalışma alanı uygun değilse ya da içinde gizli bilgi varsa durur (prova'da da)."""
+    sorun = kaynak_dizini_sorunu(kaynak)
+    if sorun:
+        hata(sorun)
+    kaynak = Path(kaynak).expanduser().resolve()
+    gizli_atlanan = []
+    dosyalar = list(kaynak_dosyalari(kaynak, gizli_atlanan))
+    if gizli_atlanan:
+        print(t(f"  Kaynak: anahtar/kimlik dosyası olduğu için gönderilmeyecek: {', '.join(g.as_posix() for g in gizli_atlanan)}",
+                f"  Source: not pushed because they are key/credential files: {', '.join(g.as_posix() for g in gizli_atlanan)}"))
+    bulunan = kaynak_gizli_tara(kaynak, dosyalar)
+    if bulunan:
+        liste = "; ".join(f"{y}:{s} ({ne})" for y, s, ne in bulunan[:20])
+        hata(t(f"Kaynak kodda gizli bilgi bulundu, HİÇBİR ŞEY gönderilmedi: {liste}. Bu bilgiyi dosyadan çıkar "
+               f"(anahtarı ortam değişkeninden okut) ya da dosyayı --haric=yol/dosya ile hariç tut.",
+               f"Secrets found in the source code, NOTHING was pushed: {liste}. Remove them from the file "
+               f"(read the key from an environment variable) or exclude the file with --haric=path/file."))
+    return kaynak, dosyalar
+
+
+def gh_kaynak_yukle(repo, kaynak, surum, dal, prova, mesaj=None, on_kontrol=None):
     """Çalışma alanının kaynak kodunu repoya commit'leyip iter (release etiketi bu commit'e gider)."""
-    import shutil, tempfile
-    dosyalar = list(kaynak_dosyalari(kaynak))
+    import shutil
+    kaynak, dosyalar = on_kontrol or kaynak_kontrol(kaynak)
     if not dosyalar:
         print(t(f"  UYARI: {kaynak} içinde yüklenecek kaynak dosyası bulunamadı.", f"  WARNING: no source files to upload in {kaynak}."))
         return
@@ -316,8 +504,8 @@ def gh_kaynak_yukle(repo, kaynak, surum, dal, prova, mesaj=None):
         return print(t(f"  UYARI: kaynak {toplam // 2**20} MB, çok büyük; yüklenmedi. En büyükler: {buyuk}. --haric=klasor ile hariç tutabilirsin.",
                        f"  WARNING: source is {toplam // 2**20} MB, too large; not uploaded. Largest: {buyuk}. Use --haric=folder to exclude."))
     if prova:
-        print(t(f"  (prova) GitHub: {kaynak} içindeki {len(dosyalar)} kaynak dosyası {repo} reposuna gönderilecek.",
-                f"  (dry run) GitHub: {len(dosyalar)} source files from {kaynak} would be pushed to {repo}."))
+        print(t(f"  (prova) GitHub: {kaynak} içindeki {len(dosyalar)} kaynak dosyası {repo} reposuna gönderilecek (gizli bilgi taraması temiz).",
+                f"  (dry run) GitHub: {len(dosyalar)} source files from {kaynak} would be pushed to {repo} (secret scan clean)."))
         return
     gecici = Path(tempfile.mkdtemp(prefix="modyukle-kaynak-"))
     try:
@@ -333,13 +521,14 @@ def gh_kaynak_yukle(repo, kaynak, surum, dal, prova, mesaj=None):
         login = gh("api", "user", "-q", ".login").stdout.strip() or "modyukle"
         git = ["git", "-C", str(klon), "-c", f"user.name={login}", "-c", f"user.email={login}@users.noreply.github.com",
                "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
-        subprocess.run([*git, "add", "-A"], capture_output=True, text=True)
-        if not subprocess.run([*git, "status", "--porcelain"], capture_output=True, text=True).stdout.strip():
+        ortam = alt_ortam()
+        subprocess.run([*git, "add", "-A"], capture_output=True, text=True, env=ortam)
+        if not subprocess.run([*git, "status", "--porcelain"], capture_output=True, text=True, env=ortam).stdout.strip():
             return print(t("  GitHub: kaynak kod zaten güncel.", "  GitHub: source code already up to date."))
-        c = subprocess.run([*git, "commit", "-m", mesaj or f"Source for v{surum}"], capture_output=True, text=True)
+        c = subprocess.run([*git, "commit", "-m", mesaj or f"Source for v{surum}"], capture_output=True, text=True, env=ortam)
         if c.returncode != 0:
             return print(t(f"  UYARI: commit başarısız: {c.stderr.strip() or c.stdout.strip()}", f"  WARNING: commit failed: {c.stderr.strip() or c.stdout.strip()}"))
-        pu = subprocess.run([*git, "push", "origin", f"HEAD:{dal}"], capture_output=True, text=True)
+        pu = subprocess.run([*git, "push", "origin", f"HEAD:{dal}"], capture_output=True, text=True, env=ortam)
         if pu.returncode != 0:
             return print(t(f"  UYARI: push başarısız, kaynak kod yüklenmedi: {pu.stderr.strip()}", f"  WARNING: push failed, source not uploaded: {pu.stderr.strip()}"))
         print(t(f"  GitHub: {len(dosyalar)} kaynak dosyası {repo}/{dal} dalına gönderildi.", f"  GitHub: pushed {len(dosyalar)} source files to {repo}/{dal}."))
@@ -422,17 +611,31 @@ def gh_proje_hazirla(slug, bilgi, ayar, prova=False):
 
 
 # ---------- Nexus Mods (v3 API) ----------
-NX = os.environ.get("NEXUS_API_BASE", "https://api.nexusmods.com/v3")
+NX_RESMI = "https://api.nexusmods.com/v3"
 NX_TEK_PARCA_SINIRI = 100 * 1024 * 1024   # bundan büyük dosyalar çok parçalı yükleme ister (desteklenmiyor)
 
 
+def nx_taban():
+    """Resmî Nexus API'si; NEXUS_API_BASE yalnızca yerel test sunucusu olabilir (anahtar başka yere gitmesin)."""
+    taban = os.environ.get("NEXUS_API_BASE", "").strip().rstrip("/")
+    if not taban or taban == NX_RESMI:
+        return NX_RESMI
+    u = urllib.parse.urlsplit(taban)
+    if u.scheme in ("http", "https") and u.hostname in ("127.0.0.1", "localhost", "::1"):
+        return taban
+    hata(t(f"NEXUS_API_BASE yalnızca yerel bir test sunucusu (127.0.0.1 / localhost) olabilir: {taban!r}",
+           f"NEXUS_API_BASE may only point to a local test server (127.0.0.1 / localhost): {taban!r}"))
+
+
 def nx_istek(yol, yontem="GET", veri=None):
-    h = {"User-Agent": UA, "apikey": os.environ.get("NEXUS_TOKEN", ""), "Accept": "application/json"}
+    h = {"User-Agent": UA, "Accept": "application/json"}
     govde = None
     if veri is not None:
         govde = json.dumps(veri).encode()
         h["Content-Type"] = "application/json"
-    req = urllib.request.Request(NX + yol, data=govde, method=yontem, headers=h)
+    req = urllib.request.Request(nx_taban() + yol, data=govde, method=yontem, headers=h)
+    # "unredirected": urllib does not copy it to a redirect target (another host / plain http)
+    req.add_unredirected_header("apikey", anahtar("NEXUS_TOKEN"))
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             ham = r.read()
@@ -469,7 +672,7 @@ def nx_adres_sor(ayar):
     if not giris:
         print(t("  Nexus atlandı.", "  Nexus skipped."))
         return False
-    m = re.search(r"nexusmods\.com/([^/\s]+)/mods/(\d+)", giris)
+    m = re.search(r"nexusmods\.com/([a-z0-9_-]+)/mods/(\d+)", giris)
     if m:
         ayar["nexus_oyun"], ayar["nexus_mod"] = m.group(1), m.group(2)
     elif giris.isdigit():
@@ -482,14 +685,16 @@ def nx_adres_sor(ayar):
 
 def nx_hazirla(ayar, tum):
     """Mod sayfasını (oyun + numara) çözer, yüklenecek dosyayı (file id) belirler. None = Nexus'u atla."""
-    if not os.environ.get("NEXUS_TOKEN"):
+    if not anahtar("NEXUS_TOKEN"):
         if tum:
             print(t("  Nexus: NEXUS_TOKEN tanımlı değil, atlanıyor.", "  Nexus: NEXUS_TOKEN is not set, skipping."))
             return None
         hata(t("NEXUS_TOKEN tanımlı değil (https://www.nexusmods.com/settings/api-keys)",
                "NEXUS_TOKEN is not set (https://www.nexusmods.com/settings/api-keys)"))
-    if not ayar.get("nexus_mod") and not nx_adres_sor(ayar):
-        return None
+    if not ayar.get("nexus_mod"):
+        if not nx_adres_sor(ayar):
+            return None
+        ayar_dogrula(ayar)   # cevap anahtarlı Nexus adresine girmeden önce
     oyun = ayar.setdefault("nexus_oyun", "minecraft")
     kod, c = nx_istek(f"/games/{oyun}/mods/{ayar['nexus_mod']}")
     mod_uid = str(nx_veri(kod, c, t("mod sayfası sorgusu", "mod page lookup")).get("id", ""))
@@ -507,10 +712,9 @@ def nx_hazirla(ayar, tum):
             liste = "; ".join(f"{i + 1}) {d.get('name')}" for i, d in enumerate(dosyalar))
             sec = sor(t(f"  Nexus'ta birden çok dosya var: {liste}. Hangisine yeni sürüm yüklensin? (numara)",
                         f"  Several files on Nexus: {liste}. Which one gets the new version? (number)"), "1")
-            try:
-                dosya_id = str(dosyalar[int(sec) - 1]["id"])
-            except (ValueError, IndexError):
+            if not re.fullmatch(r"[0-9]{1,4}", sec.strip()) or not 1 <= int(sec) <= len(dosyalar):
                 hata(t("Geçersiz seçim.", "Invalid choice."))
+            dosya_id = str(dosyalar[int(sec) - 1]["id"])
         else:
             print(t("  Nexus: sayfada henüz dosya yok, ilk dosya oluşturulacak.",
                     "  Nexus: the page has no files yet, the first file will be created."))
@@ -592,7 +796,7 @@ def nx_yukle(plan, jar, bilgi, changelog_metni, ayar, prova):
 def nexus_sayfa(proje, kabul_edildi, prova):
     """aciklamalar/<proje>.txt (Markdown) → Nexus BBCode; mod sayfasının kısa ve tam açıklamasını günceller."""
     from nexus_bbcode import md_bbcode
-    if not os.environ.get("NEXUS_TOKEN"):
+    if not anahtar("NEXUS_TOKEN"):
         hata(t("NEXUS_TOKEN tanımlı değil (https://www.nexusmods.com/settings/api-keys)",
                "NEXUS_TOKEN is not set (https://www.nexusmods.com/settings/api-keys)"))
     dosya = DIZIN.parent / "aciklamalar" / f"{proje}.txt"
@@ -606,9 +810,11 @@ def nexus_sayfa(proje, kabul_edildi, prova):
     mod_dizini = DIZIN / "modlar" / proje
     ayar_yolu = mod_dizini / "ayarlar.properties"
     ayar = ayar_oku(ayar_yolu)
+    ayar_dogrula(ayar, proje)
     if not ayar.get("nexus_mod"):
         if not nx_adres_sor(ayar):
             return
+        ayar_dogrula(ayar, proje)
         if not prova:
             mod_dizini.mkdir(parents=True, exist_ok=True)
             if not ayar_yolu.exists():
@@ -638,35 +844,65 @@ def nexus_sayfa(proje, kabul_edildi, prova):
     print(t("  Nexus: sayfa açıklaması güncellendi.", "  Nexus: page description updated."))
 
 
+def anahtar_komutu(argv, sil):
+    """modyukle anahtar [AD] [--sil]: anahtar argv'ye hiç yazılmaz, gizli girişle (getpass) alınır."""
+    import getpass
+    if not argv:
+        kasa = anahtarlar.kasa_adi()
+        print(t(f"Anahtar kasası: {kasa}" if kasa else f"Anahtar kasası yok; ŞİFRESİZ dosya: {anahtarlar.dosya_yolu()}",
+                f"Key store: {kasa}" if kasa else f"No keyring; NOT encrypted file: {anahtarlar.dosya_yolu()}"))
+        for ad in anahtarlar.TOKENLAR:
+            deger, yer = anahtarlar.oku(ad), anahtarlar.nerede(ad)
+            print(f"  {ad}: " + (f"…{deger[-4:]} ({yer})" if len(deger) > 8 else (yer or t("girilmedi", "not set"))))
+        return
+    ad = argv[0].upper()
+    if ad not in anahtarlar.TOKENLAR or len(argv) > 1:
+        hata(t(f"Kullanım: modyukle anahtar [{'|'.join(anahtarlar.TOKENLAR)}] [--sil]",
+               f"Usage: modyukle anahtar [{'|'.join(anahtarlar.TOKENLAR)}] [--sil]"))
+    if sil:
+        anahtarlar.yaz(ad, "")
+        return print(t(f"{ad} silindi.", f"{ad} deleted."))
+    deger = getpass.getpass(t(f"{ad} (yazdığın görünmez): ", f"{ad} (input is hidden): ")).strip()
+    if not deger:
+        hata(t("Boş anahtar; hiçbir şey değişmedi.", "Empty key; nothing changed."))
+    anahtarlar.yaz(ad, deger)
+    print(t(f"{ad} kaydedildi ({anahtarlar.nerede(ad)}).", f"{ad} saved ({anahtarlar.nerede(ad)})."))
+
+
 def _main():
     sys.stdout.reconfigure(line_buffering=True)
     bayraklar = {"--prova", "--incele", "--evet"}
     kaynak_dizin = next((Path(a.split("=", 1)[1]).expanduser() for a in sys.argv[1:] if a.startswith("--kaynak=")), None)
     yukleme_adi = next((a.split("=", 1)[1].strip() for a in sys.argv[1:] if a.startswith("--dosya-adi=")), "")
-    KAYNAK_HARIC.update(x for a in sys.argv[1:] if a.startswith("--haric=") for x in a.split("=", 1)[1].split(",") if x)
+    if kaynak_dizin and (sorun := kaynak_dizini_sorunu(kaynak_dizin)):
+        hata(sorun)
+    KAYNAK_HARIC.update(x.strip().replace("\\", "/").strip("/") for a in sys.argv[1:] if a.startswith("--haric=")
+                        for x in a.split("=", 1)[1].split(",") if x.strip().strip("/\\"))
     etiket = next((a.split("=", 1)[1].strip() for a in sys.argv[1:] if a.startswith("--etiket=")), "")
     surum_zorla = next((a.split("=", 1)[1].strip() for a in sys.argv[1:] if a.startswith("--surum=")), "")
     if surum_zorla and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}", surum_zorla):
         hata(t(f"Geçersiz sürüm: {surum_zorla!r}", f"Invalid version: {surum_zorla!r}"))
     if etiket and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}", etiket):
         hata(t(f"Geçersiz etiket: {etiket!r} (harf, rakam, . _ - / kullan)", f"Invalid tag: {etiket!r} (use letters, digits, . _ - /)"))
-    argv = [a for a in sys.argv[1:] if a not in bayraklar and not a.startswith(("--kaynak=", "--dosya-adi=", "--haric=", "--etiket=", "--surum="))]
+    argv = [a for a in sys.argv[1:] if a not in bayraklar | {"--sil"} and not a.startswith(("--kaynak=", "--dosya-adi=", "--haric=", "--etiket=", "--surum="))]
+    if argv[:1] == ["anahtar"]:
+        return anahtar_komutu(argv[1:], "--sil" in sys.argv[1:])
     if argv[:1] == ["kaynak"]:
         if len(argv) != 3:
             hata(t("Kullanım: modyukle kaynak <proje> <çalışma alanı> [--prova]", "Usage: modyukle kaynak <project> <workspace> [--prova]"))
         proje = re.sub(r"[^a-z0-9_]+", "_", argv[1].lower().replace("-", "_")).strip("_")
         ayar = ayar_oku(DIZIN / "modlar" / proje / "ayarlar.properties")
+        ayar_dogrula(ayar, proje)
         if not ayar.get("github_repo"):
             hata(t(f"{proje} için kayıtlı GitHub reposu yok.", f"No GitHub repo registered for {proje}."))
         ws = Path(argv[2]).expanduser().resolve()
-        if not ws.is_dir():
-            hata(t(f"Klasör yok: {ws}", f"Folder not found: {ws}"))
         return gh_kaynak_yukle(ayar["github_repo"], ws, "?", ayar.get("github_dal", "main"), "--prova" in sys.argv[1:], mesaj="Update source code")
     if argv[:1] == ["readme"]:
         if len(argv) != 2:
             hata(t("Kullanım: modyukle readme <proje> [--prova] [--evet]", "Usage: modyukle readme <project> [--prova] [--evet]"))
         proje = re.sub(r"[^a-z0-9_]+", "_", argv[1].lower().replace("-", "_")).strip("_")
         ayar = ayar_oku(DIZIN / "modlar" / proje / "ayarlar.properties")
+        ayar_dogrula(ayar, proje)
         if not ayar.get("github_repo"):
             hata(t(f"{proje} için kayıtlı GitHub reposu yok.", f"No GitHub repo registered for {proje}."))
         bilgi = {"ad": proje.replace("_", " ").title(), "mc": ayar.get("mc_surumu", "26.1.2"), "yukleyici": "NeoForge"}
@@ -705,7 +941,7 @@ def _main():
                 f"  Version overridden: {surum_zorla} (the jar says {bilgi['surum']})"))
         bilgi["surum"] = surum_zorla
     if yukleme_adi:
-        import shutil, tempfile
+        import shutil
         yukleme_adi = Path(yukleme_adi).name
         if not yukleme_adi.lower().endswith(".jar"):
             yukleme_adi += ".jar"
@@ -721,7 +957,12 @@ def _main():
 
     mod_dizini = DIZIN / "modlar" / proje
     ayar_yolu = mod_dizini / "ayarlar.properties"
+    ayar_dosyasi_dogrula(ayar_yolu)
     ayar = ayar_oku(ayar_yolu)
+    ayar_dogrula(ayar, proje)
+    kaynak_on_kontrol = None
+    if kaynak_dizin and "github" in platformlar:   # web'e bir şey gitmeden önce: klasör uygun mu, gizli bilgi var mı
+        kaynak_on_kontrol = kaynak_kontrol(kaynak_dizin)
 
     gorevler = []
     mr_id = ""
@@ -748,10 +989,13 @@ def _main():
                 print(t(f"  GitHub: {etiket_adi} zaten yüklü, atlanıyor.", f"  GitHub: {etiket_adi} already uploaded, skipping."))
             else:
                 if kaynak_dizin:
-                    gh_kaynak_yukle(repo, kaynak_dizin, bilgi["surum"], ayar["github_dal"], prova)
+                    gh_kaynak_yukle(repo, kaynak_dizin, bilgi["surum"], ayar["github_dal"], prova, on_kontrol=kaynak_on_kontrol)
+                if not prova and not anahtarlar.gh_token():
+                    hata(t("GitHub'a giriş yapılmamış (gh auth login) ve GITHUB_TOKEN yok.",
+                           "Not logged in to GitHub (gh auth login) and no GITHUB_TOKEN."))
                 gorevler.append("publishGithub")
     if "curseforge" in platformlar:
-        if not os.environ.get("CURSEFORGE_TOKEN"):
+        if not anahtar("CURSEFORGE_TOKEN"):
             hata(t("CURSEFORGE_TOKEN tanımlı değil", "CURSEFORGE_TOKEN is not set"))
         if not ayar.get("curseforge_id"):
             print(t("  CurseForge'da proje API ile oluşturulamaz. Sitede oluştur (curseforge.com → Create Project),",
@@ -761,6 +1005,7 @@ def _main():
                 ayar["curseforge_id"] = cf
                 ayar["gerekli_curseforge"] = sor(t("  CurseForge'daki gerekli bağımlılık slug'ları, virgülle", "  Required dependency slugs on CurseForge, comma-separated"),
                                                  ",".join(bilgi["gerekli"]))
+                ayar_dogrula(ayar, proje)   # cevaplar hemen denetlenir
         else:
             print(t(f"  CurseForge: proje zaten kayıtlı ({ayar['curseforge_id']}), yenisi oluşturulmayacak.", f"  CurseForge: project already registered ({ayar['curseforge_id']}), not creating a new one."))
         if ayar.get("curseforge_id"):
@@ -772,6 +1017,7 @@ def _main():
     if "nexus" in platformlar:
         nexus_plani = nx_hazirla(ayar, platform_arg == "hepsi")
 
+    ayar_dogrula(ayar, proje)   # sorulara verilen cevaplar dahil
     if not prova or ayar_yolu.exists():
         mod_dizini.mkdir(parents=True, exist_ok=True)
         if not ayar_yolu.exists():
@@ -811,14 +1057,27 @@ def _main():
     if not changelog.exists() or not changelog.read_text("utf-8").strip():
         print(t(f"  Not: {changelog} boş, değişiklik notu olarak '{bilgi['ad']} {bilgi['surum']}' yazılacak.", f"  Note: {changelog} is empty, '{bilgi['ad']} {bilgi['surum']}' will be used as the changelog."))
 
-    komut = [str(DIZIN / "gradlew"), "-p", str(DIZIN), "--console=plain", *gorevler,
+    ayar_dosyasi_dogrula(ayar_yolu)   # build.gradle bu dosyayı Java ile okuyacak
+    # Gradle görev girdilerini (accessToken dahil) proje önbelleğine düz metin yazar: her çalıştırmada geçici,
+    # yalnızca sahibinin okuyabildiği bir önbellek kullanılır ve sonunda silinir (adında PID var: süreç
+    # öldürülürse bir sonraki çalıştırma siler). Daemon da kalıcı olmasın.
+    gradle_onbellek = Path(tempfile.mkdtemp(prefix=f"modyukle-gradle-{os.getpid()}-", dir=gecici_kok()))
+    GECICI_DIZINLER.append(gradle_onbellek)
+    gradlew = DIZIN / ("gradlew.bat" if os.name == "nt" else "gradlew")
+    komut = [str(gradlew), "-p", str(DIZIN), "--console=plain", "--no-daemon", "--project-cache-dir", str(gradle_onbellek), *gorevler,
              f"-Pmod={proje}", f"-Pjar={jar}", *([f"-Petiket={etiket}"] if etiket else []), f"-Pad={bilgi['ad']}", f"-Psurum={bilgi['surum']}",
              f"-Pmc={bilgi['mc']}", f"-Pyukleyici_turu={bilgi['yukleyici']}",
              f"-Psadece_sunucu={'true' if bilgi['sadece_sunucu'] else 'false'}"]
     komut.append("-PdryRun" if prova else "-q")
     print((t("PROVA: ", "DRY RUN: ") if prova else t("Yükleniyor: ", "Uploading: ")) + ", ".join(g.removeprefix("publish") for g in gorevler))
-    r = subprocess.run(komut)
-    if r.returncode != 0:
+    # Gradle'a yalnızca çalışacak görevlerin anahtarı verilir; provada gerçek anahtar hiç verilmez.
+    gerekenler = {"publishModrinth": "MODRINTH_TOKEN", "publishCurseforge": "CURSEFORGE_TOKEN", "publishGithub": "GITHUB_TOKEN"}
+    ekle = {}
+    for gorev, ad in gerekenler.items():
+        if gorev in gorevler:
+            ekle[ad] = "dry-run" if prova else (anahtarlar.gh_token() if ad == "GITHUB_TOKEN" else anahtar(ad))
+    r = gradle_calistir(komut, anahtarlar.temiz_ortam({k: v for k, v in ekle.items() if v}))
+    if r != 0:
         hata(t("Yükleme başarısız (yukarıdaki çıktıya bak).", "Upload failed (see the output above)."))
     nexus_calistir()
     if not prova:
@@ -830,10 +1089,77 @@ def _main():
 
 
 GECICI_DIZINLER = []
+_GRADLE = []
+
+
+def gecici_kok():
+    """Anahtar taşıyabilen geçici klasörlerin yeri: Linux'ta kullanıcıya özel, bellekte duran ve oturum kapanınca
+    silinen $XDG_RUNTIME_DIR/modyukle (0700); yoksa sistemin geçici klasörü. CLI, GUI ve MCP aynı yeri kullanır."""
+    kok = os.environ.get("XDG_RUNTIME_DIR")
+    if kok and Path(kok).is_dir():
+        d = Path(kok) / "modyukle"
+        try:
+            d.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(d, 0o700)
+            return d
+        except OSError:
+            pass
+    return Path(tempfile.gettempdir())
+
+
+def _ebeveyn_olunce_dur():
+    """(Linux) modyukle öldürülürse (GUI 'Durdur', MCP zaman aşımı) Gradle da SIGTERM alsın, yetim kalıp yüklemeye devam etmesin."""
+    try:
+        import ctypes, signal
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)   # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
+def gradle_calistir(komut, env):
+    p = subprocess.Popen(komut, env=env, preexec_fn=_ebeveyn_olunce_dur if sys.platform.startswith("linux") else None)
+    _GRADLE.append(p)
+    try:
+        return p.wait()
+    finally:
+        if p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+        _GRADLE.remove(p)
+
+
+def eski_gecicileri_sil():
+    """Öldürülmüş eski çalıştırmalardan kalan Gradle önbelleklerini siler (içlerinde anahtar olabilir)."""
+    import shutil
+    for d in [*gecici_kok().glob("modyukle-gradle-*"), *Path(tempfile.gettempdir()).glob("modyukle-gradle-*")]:
+        m = re.match(r"modyukle-gradle-(\d+)-", d.name)
+        if not m:
+            continue
+        try:
+            os.kill(int(m.group(1)), 0)          # süreç hâlâ yaşıyorsa dokunma
+            continue
+        except ProcessLookupError:
+            pass
+        except (PermissionError, OSError):
+            continue
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _sinyalle_cik(signum, _frame):
+    raise SystemExit(128 + signum)   # finally blokları (geçici klasör silme, ayar geri yükleme) çalışsın
 
 
 def main():
     """--prova: Gradle'ın dry-run'ı ayarlar.properties'i okuduğu için dosya geçici yazılır, bitince eski hâline döner."""
+    import signal
+    for s in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, s):
+            signal.signal(getattr(signal, s), _sinyalle_cik)
+    eski_gecicileri_sil()
     yedek = {}
     if "--prova" in sys.argv[1:]:
         for yol in (DIZIN / "modlar").glob("*/ayarlar.properties"):

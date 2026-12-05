@@ -4,6 +4,8 @@ __pycache__/
 *.pyc
 *.yedek
 *.jar
+# Gradle wrapper — SHA-256 equals the official gradle-9.6.1-wrapper.jar.sha256 from services.gradle.org
+!yukleyici/gradle/wrapper/gradle-wrapper.jar
 .env
 konusma.md
 Project.MD

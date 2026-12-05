@@ -32,12 +32,9 @@ def ghRepo = ayar.getProperty('github_repo', '').trim()
 def gerekli = ayar.getProperty('gerekli', '').tokenize(',')*.trim()
 def istegeBagli = ayar.getProperty('istege_bagli', '').tokenize(',')*.trim()
 
-def ghToken = providers.environmentVariable('GITHUB_TOKEN').orElse(providers.provider {
-    try {
-        def pr = ['gh', 'auth', 'token'].execute()
-        pr.waitFor() == 0 ? pr.text.trim() : null
-    } catch (ignored) { null }
-})
+// modyukle.py passes GITHUB_TOKEN itself (from gh, without the other keys in gh's environment).
+// No `gh auth token` fallback here: inside Gradle, gh would see the Modrinth/CurseForge keys.
+def ghToken = providers.environmentVariable('GITHUB_TOKEN')
 
 publishMods {
     file = layout.file(providers.provider { jar })

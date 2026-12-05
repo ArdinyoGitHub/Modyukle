@@ -17,11 +17,14 @@ from pathlib import Path
 DIZIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(DIZIN))
 import modyukle  # noqa: E402
+import anahtarlar  # noqa: E402
+
+modyukle.DIL = "en"   # messages from helper functions called directly (the agent reads English)
 
 SURUM = "1.0.0"
 PROTOKOLLER = ["2025-06-18", "2025-03-26", "2024-11-05"]
 SOR_ISARETI = "\x1eSOR "
-TOKENLAR = ["MODRINTH_TOKEN", "CURSEFORGE_TOKEN", "NEXUS_TOKEN"]
+TOKENLAR = anahtarlar.TOKENLAR
 PLATFORMLAR = ["modrinth", "github", "curseforge", "nexus"]
 MODLAR = DIZIN / "modlar"
 ACIKLAMALAR = DIZIN.parent / "aciklamalar"
@@ -40,23 +43,8 @@ def proje_adi(ad):
     return p
 
 
-def anahtar_oku(ad):
-    """Önce ortam, yoksa fish evrensel değişkeni (GUI ve terminal ile aynı yer)."""
-    if os.environ.get(ad):
-        return os.environ[ad]
-    try:
-        return subprocess.run(["fish", "-c", f"echo -n ${ad}"], capture_output=True, text=True, timeout=10).stdout
-    except Exception:
-        return ""
-
-
 def ortam(dil):
-    env = dict(os.environ)
-    for ad in TOKENLAR:
-        if not env.get(ad):
-            deger = anahtar_oku(ad)
-            if deger:
-                env[ad] = deger
+    env = anahtarlar.temiz_ortam()   # modyukle.py anahtarları kasadan kendisi okur; ortamda taşınmaz
     env["MODYUKLE_GUI"] = "1"          # sorular \x1eSOR satırı olarak gelsin
     env["MODYUKLE_LANG"] = dil
     env["PYTHONUNBUFFERED"] = "1"
@@ -67,6 +55,7 @@ def modyukle_calistir(args, answers=None, dil="en", zaman_asimi=1800):
     """modyukle.py'yi çalıştırır; soruları answers'tan sırayla cevaplar."""
     cevaplar = [str(a) for a in (answers or [])]
     p = subprocess.Popen([sys.executable, str(DIZIN / "modyukle.py"), *args], cwd=str(DIZIN),
+                         preexec_fn=modyukle._ebeveyn_olunce_dur if sys.platform.startswith("linux") else None,
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          env=ortam(dil), text=True, bufsize=1)
     assert p.stdin is not None and p.stdout is not None
@@ -95,15 +84,15 @@ def modyukle_calistir(args, answers=None, dil="en", zaman_asimi=1800):
             if cevaplar:
                 cevap = cevaplar.pop(0)
                 sorular.append({"question": s.get("soru", ""), "default": s.get("varsayilan", ""), "answer": cevap})
-                cikti.append(f"[question] {s.get('soru', '')} → answered: {cevap!r}\n")
+                cikti.append(anahtarlar.maskele(f"[question] {s.get('soru', '')} → answered: {cevap!r}\n"))
                 p.stdin.write(cevap.replace("\n", " ") + "\n")
             else:
                 bekleyen = {"question": s.get("soru", ""), "default": s.get("varsayilan", "")}
-                cikti.append(f"[question] {s.get('soru', '')} → NO ANSWER, stopping\n")
+                cikti.append(anahtarlar.maskele(f"[question] {s.get('soru', '')} → NO ANSWER, stopping\n"))
                 p.stdin.write("__MODYUKLE_IPTAL__\n")
             p.stdin.flush()
             continue
-        cikti.append(satir)
+        cikti.append(anahtarlar.maskele(satir))   # satır satır, KISALTMADAN önce (kesilen anahtar artık eşleşmezdi)
     try:
         kod = p.wait(timeout=30)
     except subprocess.TimeoutExpired:
@@ -231,9 +220,11 @@ def a_set_description(a):
 def a_set_setting(a):
     proje = proje_adi(a["project"])
     anahtar = str(a["key"]).strip()
-    if not re.fullmatch(r"[A-Za-z0-9_.]+", anahtar):
-        raise AracHatasi(f"Invalid key: {anahtar!r}")
+    if anahtar not in modyukle.AYAR_KURALLARI:
+        raise AracHatasi(f"Unknown key: {anahtar!r}. Allowed: {', '.join(modyukle.AYAR_KURALLARI)}")
     deger = str(a.get("value", "")).replace("\n", " ").strip()
+    if deger and not re.fullmatch(modyukle.AYAR_KURALLARI[anahtar], deger):
+        raise AracHatasi(f"Invalid value for {anahtar}: {deger!r}")
     d = MODLAR / proje
     d.mkdir(parents=True, exist_ok=True)
     yol = d / "ayarlar.properties"
@@ -244,18 +235,22 @@ def a_set_setting(a):
 
 
 def a_status(_):
-    anahtarlar = {}
+    durum = {}
     for ad in TOKENLAR:
-        deger = anahtar_oku(ad)
-        anahtarlar[ad] = f"set (…{deger[-4:]})" if len(deger) > 8 else ("set" if deger else "NOT SET")
+        deger, yer = anahtarlar.oku(ad), anahtarlar.nerede(ad)
+        durum[ad] = (f"set (…{deger[-4:]}, {yer})" if len(deger) > 8 else f"set ({yer})") if deger else "NOT SET"
     try:
-        r = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True, timeout=20)
+        r = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True, timeout=20,
+                           env=anahtarlar.temiz_ortam(github=True))
         m = re.search(r"account (\S+)", r.stdout + r.stderr)
         gh = f"logged in as {m.group(1)}" if r.returncode == 0 and m else "NOT logged in (run: gh auth login --web)"
     except FileNotFoundError:
         gh = "gh (GitHub CLI) is not installed"
-    return {"tokens": anahtarlar, "github": gh, "tool_dir": str(DIZIN),
-            "note": "Tokens are read from the environment or fish universal variables (set -Ux NAME value)."}, True
+    kasa = anahtarlar.kasa_adi()
+    return {"tokens": durum, "github": gh, "tool_dir": str(DIZIN),
+            "key_store": f"system keyring ({kasa})" if kasa else f"fallback file, NOT encrypted ({anahtarlar.dosya_yolu()})",
+            "note": "Keys are entered by the user in the Modyukle GUI (Settings → API keys); never ask the user to "
+                    "paste a key into the chat."}, True
 
 
 def bayraklar(a):
@@ -288,7 +283,11 @@ def a_upload(a):
     if a.get("version"):
         args.append(f"--surum={a['version']}")
     if a.get("source_workspace"):
-        args.append(f"--kaynak={Path(a['source_workspace']).expanduser()}")
+        ws = Path(a["source_workspace"]).expanduser()
+        sorun = modyukle.kaynak_dizini_sorunu(ws)
+        if sorun:
+            raise AracHatasi(sorun)
+        args.append(f"--kaynak={ws.resolve()}")
     if a.get("exclude"):
         args.append("--haric=" + ",".join(a["exclude"]))
     return modyukle_calistir(args, a.get("answers"), a.get("language", "en"))
@@ -308,9 +307,10 @@ def a_nexus_page(a):
 
 def a_push_source(a):
     ws = Path(a["workspace"]).expanduser()
-    if not ws.is_dir():
-        raise AracHatasi(f"Folder not found: {ws}")
-    args = ["kaynak", proje_adi(a["project"]), str(ws), *bayraklar(a)]
+    sorun = modyukle.kaynak_dizini_sorunu(ws)
+    if sorun:
+        raise AracHatasi(sorun)
+    args = ["kaynak", proje_adi(a["project"]), str(ws.resolve()), *bayraklar(a)]
     if a.get("exclude"):
         args.append("--haric=" + ",".join(a["exclude"]))
     return modyukle_calistir(args, a.get("answers"), a.get("language", "en"))
@@ -393,6 +393,10 @@ def arac_listesi():
 
 
 # ---------- JSON-RPC ----------
+def hata_sonucu(metin):
+    return {"content": [{"type": "text", "text": anahtarlar.maskele(metin)}], "isError": True}
+
+
 def gonder(mesaj):
     sys.stdout.write(json.dumps(mesaj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
@@ -413,19 +417,22 @@ def isle(m):
     if yontem == "tools/list":
         return {"tools": arac_listesi()}
     if yontem == "tools/call":
+        anahtarlar.maske_yenile()   # anahtarlar başka süreçte (GUI, gh) değişmiş olabilir
         ad = params.get("name")
         if ad not in ARAC_ISLEV:
             raise LookupError(f"Unknown tool: {ad}")
         try:
             sonuc, basarili = ARAC_ISLEV[ad](params.get("arguments") or {})
         except AracHatasi as e:
-            return {"content": [{"type": "text", "text": f"ERROR: {e}"}], "isError": True}
+            return hata_sonucu(f"ERROR: {e}")
         except KeyError as e:
-            return {"content": [{"type": "text", "text": f"ERROR: missing argument {e}"}], "isError": True}
+            return hata_sonucu(f"ERROR: missing argument {e}")
         except Exception as e:  # noqa: BLE001
-            return {"content": [{"type": "text", "text": f"ERROR: {type(e).__name__}: {e}"}], "isError": True}
-        return {"content": [{"type": "text", "text": json.dumps(sonuc, ensure_ascii=False, indent=2)}],
-                "structuredContent": sonuc, "isError": not basarili}
+            return hata_sonucu(f"ERROR: {type(e).__name__}: {e}")
+        # Everything returned here reaches the AI model: mask any known key value, whatever produced it.
+        metin = anahtarlar.maskele(json.dumps(sonuc, ensure_ascii=False, indent=2))
+        return {"content": [{"type": "text", "text": metin}],
+                "structuredContent": json.loads(metin), "isError": not basarili}
     if kimlik is None:      # bildirimler (notifications/initialized, cancelled …)
         return None
     raise LookupError(f"Method not found: {yontem}")
@@ -450,7 +457,7 @@ def main():
             continue
         except Exception as e:  # noqa: BLE001
             if kimlik is not None:
-                gonder({"jsonrpc": "2.0", "id": kimlik, "error": {"code": -32603, "message": str(e)}})
+                gonder({"jsonrpc": "2.0", "id": kimlik, "error": {"code": -32603, "message": anahtarlar.maskele(str(e))}})
             continue
         if kimlik is not None and sonuc is not None:
             gonder({"jsonrpc": "2.0", "id": kimlik, "result": sonuc})

@@ -2,7 +2,7 @@
 """Modyukle — graphical front end for modyukle.
 Runs modyukle.py in the background; its questions show up as dialogs.
 Default language: English. Turkish can be selected in Settings → Language."""
-import html, json, os, re, subprocess, sys, time
+import html, json, os, re, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 
 from PyQt6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer, QUrl
@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
 DIZIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(DIZIN))
 import modyukle  # noqa: E402  (jar_bilgisi için)
+import anahtarlar  # noqa: E402  (API anahtarları)
 
 SOR_ISARETI = "\x1eSOR "
 AYAR = QSettings("ardao", "modyukle-gui")
@@ -110,10 +111,18 @@ S = {
                 "you can add the rest later from <i>Settings → API keys</i>.<br><br>",
                 "<b>Hoş geldin!</b> Modları yükleyebilmek için platform anahtarlarına ihtiyaç var. "
                 "İstediğini şimdi gir, kalanını sonra <i>Ayarlar → API anahtarları</i> bölümünden ekleyebilirsin.<br><br>"),
-    "api_intro": ("Keys are stored on this computer as fish universal variables; the <code>modyukle</code> "
-                  "command in the terminal uses the same keys. Fields left empty stay unchanged.",
-                  "Anahtarlar bu bilgisayarda fish evrensel değişkeni olarak saklanır; terminaldeki "
-                  "<code>modyukle</code> de aynı anahtarları kullanır. Boş bıraktığın alan değişmez."),
+    "api_intro": ("Keys are kept in {}. The <code>modyukle</code> command and the MCP server use the same keys. "
+                  "Fields left empty stay unchanged.",
+                  "Anahtarlar {} içinde saklanır. Terminaldeki <code>modyukle</code> ve MCP sunucusu da aynı "
+                  "anahtarları kullanır. Boş bıraktığın alan değişmez."),
+    "store_keyring": ("the system keyring (<b>{}</b>, encrypted: KWallet / GNOME Keyring)",
+                      "sistemin anahtar kasası (<b>{}</b>, şifreli: KWallet / GNOME Keyring)"),
+    "store_file": ("<span style='color:#d9a43a'><b>a file that is NOT encrypted</b></span> (<code>{}</code>, readable "
+                   "only by your user) because no system keyring was found — install the Python <code>keyring</code> "
+                   "package and a keyring service (KWallet, GNOME Keyring) to encrypt them",
+                   "<span style='color:#d9a43a'><b>ŞİFRESİZ bir dosya</b></span> (<code>{}</code>, yalnızca senin "
+                   "kullanıcın okuyabilir), çünkü sistem anahtar kasası bulunamadı — şifrelemek için Python "
+                   "<code>keyring</code> paketini ve bir anahtar kasası servisini (KWallet, GNOME Keyring) kur"),
     "key": ("Key:", "Anahtar:"),
     "show": ("Show", "Göster"),
     "delete_key": ("Delete the saved key", "Kayıtlı anahtarı sil"),
@@ -121,8 +130,11 @@ S = {
     "mr_hint": ("(permissions: Create versions, Write projects, Read projects)", "(izinler: Create versions, Write projects, Read projects)"),
     "cf_hint": ("(the Upload API token is needed for uploading)", "(yükleme için Upload API token'ı gerekir)"),
     "nx_hint": ("(personal API key of the account that owns the mod page)", "(mod sayfasının sahibi hesabın kişisel API anahtarı)"),
-    "saved_key": ("saved (…{})", "kayıtlı (…{})"),
-    "saved_key_short": ("saved", "kayıtlı"),
+    "saved_key": ("saved (…{}) · {}", "kayıtlı (…{}) · {}"),
+    "saved_key_short": ("saved · {}", "kayıtlı · {}"),
+    "where_keyring": ("system keyring", "sistem kasası"),
+    "where_file": ("file, not encrypted", "dosya, şifresiz"),
+    "where_env": ("environment variable", "ortam değişkeni"),
     "not_set": ("not set", "girilmedi"),
     "gh_ok": ("Logged in: <b>{}</b> (no key needed, <code>gh</code> is used)",
               "Giriş yapılmış: <b>{}</b> (anahtar gerekmez, <code>gh</code> kullanılıyor)"),
@@ -162,7 +174,6 @@ S = {
     "cancel": ("Cancel", "Vazgeç"),
     "not_now": ("Not now", "Şimdi değil"),
     "save_fail": ("Could not save: {}", "Kaydedilemedi: {}"),
-    "fish_fail": ("fish command failed", "fish komutu başarısız"),
 }
 
 
@@ -192,43 +203,28 @@ def evet_hayir_kutusu(parent, baslik, metin, varsayilan_evet=False):
     return k.exec() == QMessageBox.StandardButton.Yes
 
 
-# ---------- API anahtarları (fish evrensel değişkenleri) ----------
-def anahtar_oku(ad):
-    """Önce ortam, yoksa fish evrensel değişkeni (terminaldeki modyukle de aynı yerden okur)."""
-    deger = os.environ.get(ad)
-    if deger:
-        return deger
-    try:
-        return subprocess.run(["fish", "-c", f"echo -n ${ad}"], capture_output=True, text=True, timeout=10).stdout
-    except Exception:
-        return ""
+# ---------- API anahtarları (anahtarlar.py: sistem kasası, yoksa yalnızca sahibinin okuyabildiği dosya) ----------
+anahtar_oku = anahtarlar.oku
+anahtar_yaz = anahtarlar.yaz
 
 
-def anahtar_yaz(ad, deger):
-    """fish evrensel değişkeni olarak saklar (boş = sil). Değer komut satırına değil argv'ye gider."""
-    if deger:
-        cmd = ["fish", "-c", "set -Ux $argv[1] $argv[2]", ad, deger]
-    else:
-        cmd = ["fish", "-c", "set -e -U $argv[1]; set -e $argv[1]; true", ad]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-    if r.returncode != 0:
-        raise RuntimeError(r.stderr.strip() or T("fish_fail"))
-    if deger:
-        os.environ[ad] = deger
-    else:
-        os.environ.pop(ad, None)
+def tokenlari_cikar(env):
+    """Anahtar gerektirmeyen süreçler (çalışma alanı derlemesi) için: tüm anahtarları ortamdan çıkarır."""
+    for ad in anahtarlar.TOKENLAR + anahtarlar.GITHUB_ORTAM:
+        env.remove(ad)
 
 
-def tokenlari_tamamla(env):
-    for ad, _, _, _ in TOKENLAR:
-        if not env.contains(ad):
-            deger = anahtar_oku(ad)
-            if deger:
-                env.insert(ad, deger)
+def saklama_yeri():
+    kr = anahtarlar.kasa_adi()
+    return T("store_keyring", kr) if kr else T("store_file", html.escape(str(anahtarlar.dosya_yolu())))
 
 
-def maske(deger):
-    return T("saved_key", deger[-4:]) if len(deger) > 8 else (T("saved_key_short") if deger else T("not_set"))
+def maske(ad):
+    deger = anahtar_oku(ad)
+    if not deger:
+        return T("not_set")
+    yer = T({"env": "where_env", "keyring": "where_keyring", "file": "where_file"}.get(anahtarlar.nerede(ad), "where_file"))
+    return T("saved_key", deger[-4:], yer) if len(deger) > 8 else T("saved_key_short", yer)
 
 
 # ---------- Hermes MCP kaydı (~/.hermes/config.yaml → mcp_servers.modyukle) ----------
@@ -281,7 +277,7 @@ def mcp_durumu():
 
 def mcp_ayarla(acik):
     """Yalnızca ilgili satırları değiştirir; dosyanın geri kalanına (yorumlar, sıra) dokunmaz."""
-    yol = hermes_ayar_yolu()
+    yol = hermes_ayar_yolu().resolve()   # sembolik bağsa bağın kendisini değil hedef dosyayı güncelle
     eski = yol.read_text(encoding="utf-8")
     satirlar = eski.splitlines()
     deger = "true" if acik else "false"
@@ -316,9 +312,16 @@ def mcp_ayarla(acik):
             raise RuntimeError("config.yaml doğrulanamadı")
     except ImportError:
         pass
-    gecici = yol.with_suffix(".yaml.modyukle-tmp")
-    gecici.write_text(yeni, encoding="utf-8")
-    os.replace(gecici, yol)
+    # config.yaml başka API anahtarları da içerir: geçici dosya 0600 açılır, eski dosyanın izni korunur.
+    fd, gecici = tempfile.mkstemp(dir=yol.parent, prefix=".config.yaml.", suffix=".modyukle-tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(yeni)
+        os.chmod(gecici, stat.S_IMODE(yol.stat().st_mode))
+        os.replace(gecici, yol)
+    except BaseException:
+        Path(gecici).unlink(missing_ok=True)
+        raise
 
 
 class GhGirisPenceresi(QDialog):
@@ -355,6 +358,9 @@ class GhGirisPenceresi(QDialog):
         v.addLayout(sat)
 
         self.p = QProcess(self)
+        gh_env = QProcessEnvironment.systemEnvironment()
+        tokenlari_cikar(gh_env)
+        self.p.setProcessEnvironment(gh_env)
         self.p.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.p.readyReadStandardOutput.connect(self.okunan)
         self.p.finished.connect(self.bitti)
@@ -439,7 +445,7 @@ class AyarPenceresi(QDialog):
         # --- API keys ---
         api = QWidget()
         al = QVBoxLayout(api)
-        giris = QLabel((T("welcome") if ilk else "") + T("api_intro"))
+        giris = QLabel((T("welcome") if ilk else "") + T("api_intro", saklama_yeri()))
         giris.setWordWrap(True)
         al.addWidget(giris)
         self.alanlar, self.silinecek = {}, {}
@@ -448,7 +454,7 @@ class AyarPenceresi(QDialog):
             f = QFormLayout(kutu)
             mevcut = anahtar_oku(ad)
             e = QLineEdit(echoMode=QLineEdit.EchoMode.Password)
-            e.setPlaceholderText(maske(mevcut))
+            e.setPlaceholderText(maske(ad))
             goster = QCheckBox(T("show"))
             goster.toggled.connect(lambda a, e=e: e.setEchoMode(
                 QLineEdit.EchoMode.Normal if a else QLineEdit.EchoMode.Password))
@@ -500,9 +506,11 @@ class AyarPenceresi(QDialog):
         v.addWidget(d)
 
     def gh_yenile(self):
+        anahtarlar.maske_yenile()   # giriş/çıkıştan sonra yeni GitHub token'ı da maskelensin
         self.gh_login_adi = ""
         try:
-            r = subprocess.run(["gh", "api", "user", "-q", ".login"], capture_output=True, text=True, timeout=15)
+            r = subprocess.run(["gh", "api", "user", "-q", ".login"], capture_output=True, text=True, timeout=15,
+                               env=anahtarlar.temiz_ortam(github=True))
             if r.returncode == 0:
                 self.gh_login_adi = r.stdout.strip()
         except FileNotFoundError:
@@ -528,7 +536,7 @@ class AyarPenceresi(QDialog):
         if not evet_hayir_kutusu(self, T("gh_logout"), T("gh_logout_q", html.escape(self.gh_login_adi))):
             return
         cmd = ["gh", "auth", "logout", "-h", "github.com"] + (["-u", self.gh_login_adi] if self.gh_login_adi else [])
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20, env=anahtarlar.temiz_ortam(github=True))
         if r.returncode != 0:
             QMessageBox.warning(self, T("gh_logout"), T("gh_logout_fail", (r.stderr or r.stdout).strip()))
         self.gh_yenile()
@@ -801,6 +809,7 @@ class Pencere(QMainWindow):
         self.calistir.setText(T("run_dry") if self.prova.isChecked() else T("upload"))
 
     def yaz(self, metin, renk=None):
+        metin = anahtarlar.maskele(metin)
         if renk is None:
             if metin.startswith(("HATA", "ERROR")) or "FAILED" in metin:
                 renk = "#e05252"
@@ -836,6 +845,8 @@ class Pencere(QMainWindow):
         AYAR.setValue("calisma_alanlari", "\n".join(yollar))
         env = QProcessEnvironment.systemEnvironment()
         env.insert("PYTHONUNBUFFERED", "1")
+        tokenlari_cikar(env)   # çalışma alanının Gradle derlemesi (ve indirdiği eklentiler) anahtarları görmesin
+        anahtarlar.maske_yenile()
         self.d_tampon = ""
         self.derleme = QProcess(self)
         self.derleme.setProcessEnvironment(env)
@@ -1012,7 +1023,8 @@ class Pencere(QMainWindow):
         env.insert("MODYUKLE_GUI", "1")
         env.insert("MODYUKLE_LANG", DIL)
         env.insert("PYTHONUNBUFFERED", "1")
-        tokenlari_tamamla(env)
+        tokenlari_cikar(env)    # modyukle anahtarları kasadan kendisi okur; ortamdaki eski kopyalar karışmasın
+        anahtarlar.maske_yenile()
 
         self.tampon = ""
         self.surec = QProcess(self)
@@ -1082,10 +1094,11 @@ class Pencere(QMainWindow):
         self.proje_degisti()
 
     def surec_durdur(self):
-        if self.surec:
-            self.surec.kill()
-        if self.derleme:
-            self.derleme.kill()
+        # Önce terminate: modyukle temizliğini yapsın (geçici Gradle önbelleği silinsin, Gradle durdurulsun).
+        for p in (self.surec, self.derleme):
+            if p and p.state() != QProcess.ProcessState.NotRunning:
+                p.terminate()
+                QTimer.singleShot(20000, lambda p=p: p.state() != QProcess.ProcessState.NotRunning and p.kill())
 
     def kilitle(self, calisiyor):
         self.calistir.setEnabled(not calisiyor)
@@ -1098,7 +1111,14 @@ class Pencere(QMainWindow):
     def closeEvent(self, e):
         if (self.surec or self.derleme) and not evet_hayir_kutusu(self, T("title"), T("running_quit")):
             return e.ignore()
-        self.surec_durdur()
+        # Pencere kapanırken Qt süreci hemen SIGKILL'ler: önce modyukle'nin temizliğini (geçici Gradle önbelleği,
+        # ayar geri yükleme) bitirmesini bekle, ancak süre dolarsa öldür.
+        for p in (self.surec, self.derleme):
+            if p and p.state() != QProcess.ProcessState.NotRunning:
+                p.terminate()
+                if not p.waitForFinished(20000):
+                    p.kill()
+                    p.waitForFinished(3000)
         self.dosyalari_kaydet()
         e.accept()
 
