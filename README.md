@@ -7,6 +7,8 @@ Upload a Minecraft mod to all of these platforms with a single command (or a sma
 - **GitHub Releases**
 - **Nexus Mods**
 
+**New:** API keys are now stored in the system keyring (**KWallet** on KDE, GNOME Keyring, Windows Credential Manager, macOS Keychain) instead of shell variables — old fish variables are migrated automatically. See [Tokens](#tokens-once) and [Security](#security).
+
 Built for MCreator workspaces, but works with any mod jar. It lives outside the mod's own project because MCreator overwrites `build.gradle`; uploading is done by a standalone Gradle project using [mod-publish-plugin](https://modmuss50.github.io/mod-publish-plugin/) 2.2.1.
 
 ## Repository layout
