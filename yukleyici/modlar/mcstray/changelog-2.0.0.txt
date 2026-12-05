@@ -1,0 +1,7 @@
+- Updated to Minecraft 26.3 (NeoForge)
+- New: Walled City 99, a huge underground city under a concrete dome (Midtown, The Slums and the Zurg-infested Dead City), with broken robots to find
+- New: Sweeper 457 robot in villages and the Distress Receiver that leads you to the city
+- B-12 is now made by having Doc repair a Broken Robot. It teleports to you, its inventory is owner-only, sneak + right-click picks it up, and Doc can fit it with a Defluxor
+- Doc now runs a shop and fights Zurgs
+- Defluxor reworked: a wide UV light that wipes out Zurgs and burns undead
+- New: Sentinel Blaster, a long-range stun gun sometimes dropped by Sentinels

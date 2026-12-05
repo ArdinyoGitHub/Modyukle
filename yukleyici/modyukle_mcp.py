@@ -285,6 +285,8 @@ def a_upload(a):
         args.append(f"--dosya-adi={a['file_name']}")
     if a.get("tag"):
         args.append(f"--etiket={a['tag']}")
+    if a.get("version"):
+        args.append(f"--surum={a['version']}")
     if a.get("source_workspace"):
         args.append(f"--kaynak={Path(a['source_workspace']).expanduser()}")
     if a.get("exclude"):
@@ -357,6 +359,7 @@ ARACLAR = [
                         "description": "Submit a draft Modrinth project for review without asking."},
       "file_name": {"type": "string", "description": "Upload under this file name (default: the jar's own name)."},
       "tag": {"type": "string", "description": "GitHub release tag (default v<version>)."},
+      "version": {"type": "string", "description": "Override the version number read from the jar's mods.toml."},
       "source_workspace": {"type": "string", "description": "MCreator workspace whose source is committed to the "
                            "GitHub repo before the release."},
       "exclude": HARIC, "answers": CEVAPLAR, "language": DIL_},

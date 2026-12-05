@@ -1,0 +1,5 @@
+- Rebuilt for NeoForge, Minecraft 26.1.2 (the previous CurseForge file was a Forge 1.19.4 snapshot)
+- Five biomes: Violet, Crimson, Emerald, Midas, Allay
+- Prism Dimension
+- Nine new wood types
+- Requires TerraBlender

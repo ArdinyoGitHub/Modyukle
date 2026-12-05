@@ -23,6 +23,7 @@ Modrinth'te yüklemeden sonra: sürümün ortamı (client/server) ayarlanır (ay
 varsayılan client_and_server) ve proje taslaksa incelemeye göndermek istenip istenmediği sorulur.
 --incele : sormadan incelemeye gönder.
 --etiket=TAG : GitHub release etiketi (varsayılan: v<sürüm>).
+--surum=X : Sürüm numarası (varsayılan: jar'daki mods.toml'dan okunur; jar yanlış sürüm yazıyorsa kullan).
 --dosya-adi=AD : Platformlara yüklenecek jar dosyasının adı (varsayılan: jar'ın kendi adı).
 --kaynak=DIR : GitHub'a jar'ın yanında çalışma alanının kaynak kodunu da gönderir.
 Ortam değerleri: client_and_server, client_only, client_only_server_optional, server_only,
@@ -276,18 +277,23 @@ def gh(*args, sessiz=True):
     return subprocess.run(["gh", *args], capture_output=sessiz, text=True)
 
 
-KAYNAK_ATLA_DIZIN = {".git", "build", ".gradle", "run", "runs", "out", ".idea", ".vscode", ".mcreator", "__pycache__", "node_modules", "logs", "MCreator", "bin", ".settings"}
+KAYNAK_ATLA_DIZIN = {".git", "build", ".gradle", "run", "runs", "out", ".idea", ".vscode", ".mcreator", "__pycache__", "node_modules", "logs", "MCreator", "bin", ".settings", ".eclipse"}
+KAYNAK_ATLA_DOSYA = {".classpath", ".project", ".directory", ".DS_Store", "Thumbs.db"}
+KAYNAK_ATLA_UZANTI = (".jar", ".class", ".log", ".bak_mcreator_credit", ".bak")
+KAYNAK_KOK_RESIM = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".psd", ".kra", ".xcf")  # kökteki referans/taslak resimler
 KAYNAK_TOPLAM_SINIRI = 200 * 1024 * 1024
 KAYNAK_HARIC = set()  # --haric=klasor1,klasor2 (üst düzey klasör adları)
 
 
 def kaynak_dosyalari(kok):
-    """Kaynak koddan GitHub'a gidecek dosyalar (derleme çıktıları ve cache hariç)."""
+    """Kaynak koddan GitHub'a gidecek dosyalar (derleme çıktıları, IDE dosyaları, yedekler ve kökteki resimler hariç)."""
     for yol in sorted(kok.rglob("*")):
         goreli = yol.relative_to(kok)
         if not yol.is_file() or yol.is_symlink() or KAYNAK_ATLA_DIZIN & set(goreli.parts[:-1]) or goreli.parts[0] in KAYNAK_HARIC:
             continue
-        if yol.suffix in (".jar", ".class", ".log") and goreli.as_posix() != "gradle/wrapper/gradle-wrapper.jar":
+        if yol.name in KAYNAK_ATLA_DOSYA or (len(goreli.parts) == 1 and yol.suffix.lower() in KAYNAK_KOK_RESIM):
+            continue
+        if yol.name.endswith(KAYNAK_ATLA_UZANTI) and goreli.as_posix() != "gradle/wrapper/gradle-wrapper.jar":
             continue
         if yol.stat().st_size > 50 * 1024 * 1024:
             continue
@@ -639,9 +645,12 @@ def _main():
     yukleme_adi = next((a.split("=", 1)[1].strip() for a in sys.argv[1:] if a.startswith("--dosya-adi=")), "")
     KAYNAK_HARIC.update(x for a in sys.argv[1:] if a.startswith("--haric=") for x in a.split("=", 1)[1].split(",") if x)
     etiket = next((a.split("=", 1)[1].strip() for a in sys.argv[1:] if a.startswith("--etiket=")), "")
+    surum_zorla = next((a.split("=", 1)[1].strip() for a in sys.argv[1:] if a.startswith("--surum=")), "")
+    if surum_zorla and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}", surum_zorla):
+        hata(t(f"Geçersiz sürüm: {surum_zorla!r}", f"Invalid version: {surum_zorla!r}"))
     if etiket and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}", etiket):
         hata(t(f"Geçersiz etiket: {etiket!r} (harf, rakam, . _ - / kullan)", f"Invalid tag: {etiket!r} (use letters, digits, . _ - /)"))
-    argv = [a for a in sys.argv[1:] if a not in bayraklar and not a.startswith(("--kaynak=", "--dosya-adi=", "--haric=", "--etiket="))]
+    argv = [a for a in sys.argv[1:] if a not in bayraklar and not a.startswith(("--kaynak=", "--dosya-adi=", "--haric=", "--etiket=", "--surum="))]
     if argv[:1] == ["kaynak"]:
         if len(argv) != 3:
             hata(t("Kullanım: modyukle kaynak <proje> <çalışma alanı> [--prova]", "Usage: modyukle kaynak <project> <workspace> [--prova]"))
@@ -691,6 +700,10 @@ def _main():
     proje = re.sub(r"[^a-z0-9_]+", "_", proje_arg.lower().replace("-", "_")).strip("_")
     slug = proje.replace("_", "-")
     bilgi = jar_bilgisi(jar)
+    if surum_zorla and surum_zorla != bilgi["surum"]:
+        print(t(f"  Sürüm elle verildi: {surum_zorla} (jar'da {bilgi['surum']} yazıyor)",
+                f"  Version overridden: {surum_zorla} (the jar says {bilgi['surum']})"))
+        bilgi["surum"] = surum_zorla
     if yukleme_adi:
         import shutil, tempfile
         yukleme_adi = Path(yukleme_adi).name
