@@ -42,6 +42,21 @@ Project IDs are stored in `yukleyici/modlar/<project>/ayarlar.properties` (creat
 ## GUI
 `python3 yukleyici/modyukle_gui.py` — pick a game and a source (ready `.jar` or build from a workspace), choose platforms, edit changelog / settings / descriptions, and run (with dry-run option). Settings (⚙, Ctrl+,) hold the language (English default, Turkish available), API keys and GitHub login/logout.
 
+## MCP server (AI agents)
+`yukleyici/modyukle_mcp.py` is a stdio MCP server (standard library only, no extra packages) so an AI agent can use Modyukle.
+
+Tools: `status` (keys/GitHub login), `list_projects`, `get_project`, `jar_info`, `find_jars`, `set_changelog`, `set_description`, `set_setting`, `upload`, `update_github_readme`, `update_nexus_page`, `push_source`.
+
+- Everything that touches a website is a **dry run unless `dry_run=false`** is passed.
+- modyukle's questions (CurseForge ID, Nexus page address, "submit for review?") are answered from the `answers` list in order. If it runs out, the run stops cleanly and returns `pending_question`; call again with the answer appended.
+- Keys come from the environment or fish universal variables, same as the CLI/GUI.
+
+Hermes: `hermes mcp add modyukle --command /usr/bin/python3 --args /path/to/yukleyici/modyukle_mcp.py`, then `hermes config set mcp_servers.modyukle.timeout 1800` (uploads can take longer than the default 300 s).
+Other clients (Claude Desktop, etc.):
+```json
+{"mcpServers": {"modyukle": {"command": "/usr/bin/python3", "args": ["/path/to/yukleyici/modyukle_mcp.py"]}}}
+```
+
 ## Tokens (once)
 | Variable | Where to get it | Permissions |
 |---|---|---|

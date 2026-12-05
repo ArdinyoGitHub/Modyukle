@@ -59,6 +59,8 @@ def sor(soru, varsayilan=""):
         # GUI (modyukle_gui.py) bu satırı yakalayıp pencere açar, cevabı stdin'e tek satır yazar.
         print("\x1eSOR " + json.dumps({"soru": soru.strip(), "varsayilan": varsayilan}), flush=True)
         cevap = sys.stdin.readline().strip()
+        if cevap == "__MODYUKLE_IPTAL__":   # MCP sunucusu: cevap verilmedi → temiz çık (finally blokları çalışsın)
+            hata(t("Soru cevaplanmadı, işlem durduruldu.", "Question was not answered; stopped."))
         return cevap or varsayilan
     try:
         cevap = input(f"{soru}{f' [{varsayilan}]' if varsayilan else ''}: ").strip()
