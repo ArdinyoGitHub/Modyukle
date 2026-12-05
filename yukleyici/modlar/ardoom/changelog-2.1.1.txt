@@ -1,0 +1,2 @@
+- Fixed Argent Tubes not filling when a demon died from fire, falling, explosions or grenades after you hit it: the kill now counts for the last player who damaged it
+- MCDoom grenades now credit the player who threw them

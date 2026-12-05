@@ -1,0 +1,10 @@
+- Updated to Minecraft 26.3 (NeoForge)
+- New bounty bosses: Krubis (Zephyr Paradise) and Douglas (Port Terenne). They fight with Gus and Sweezy, use alt-fire, and always drop their gun
+- New shopkeepers in Zephyr villages: Gene (Bounty Hunter armor, Knifey, Lezduit repair) and Mr. Keeps (gun upgrade units)
+- Gun upgrades at the smithing table: Multi-Glob Kenny, Goop Suck Gus and Portal Sweezy, each with its own alt-fire (Goop Suck strips enemy armor, Summoning Portal fires crystals)
+- New gun: Lezduit. Five seconds of chain lightning at every enemy on screen, then a 20 second recharge. Merks rarely drop a broken Lezduit that Gene can repair
+- Creature shots turn into Creature Children that latch on and bite enemies
+- Kenny introduces himself the first time you hold him
+- Bounty Hunter chestplate tooltip explains the jetpack; jetpack fuel and hover time reduced
+- Zephyr Main is now the grass of Zephyr Paradise, so trees, flowers and animals spawn on it (new chunks only)
+- Gatlus sky now shows correctly with shaders
