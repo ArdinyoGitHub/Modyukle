@@ -28,7 +28,7 @@ if DIL not in dict(DILLER):
 S = {
     "title": ("Modyukle", "Modyukle"),
     "settings": ("Settings", "Ayarlar"),
-    "settings_tip": ("Language and API keys (Ctrl+,)", "Dil ve API anahtarları (Ctrl+,)"),
+    "settings_tip": ("Language, MCP server and API keys (Ctrl+,)", "Dil, MCP sunucusu ve API anahtarları (Ctrl+,)"),
     "jar_group": ("Jar file (you can drag && drop it here)", "Jar dosyası (sürükleyip bırakabilirsin)"),
     "src_group": ("Game and source", "Oyun ve kaynak"),
     "game": ("Game:", "Oyun:"),
@@ -145,6 +145,19 @@ S = {
                     "<b>{}</b> GitHub hesabından çıkılsın mı?<br><br>Terminaldeki <code>gh</code> ve diğer projeler "
                     "aynı girişi kullandığı için onlar da çıkış yapmış olur."),
     "gh_logout_fail": ("Could not log out:\n{}", "Çıkış yapılamadı:\n{}"),
+    "mcp_group": ("MCP server (Hermes)", "MCP sunucusu (Hermes)"),
+    "mcp_enable": ("Enable the Modyukle MCP server in Hermes", "Modyukle MCP sunucusunu Hermes'te etkinleştir"),
+    "mcp_on": ("<span style='color:#4caf50'>Enabled</span> in <code>{}</code>",
+               "<code>{}</code> içinde <span style='color:#4caf50'>açık</span>"),
+    "mcp_off": ("<span style='color:#d9a43a'>Disabled</span> in <code>{}</code>",
+                "<code>{}</code> içinde <span style='color:#d9a43a'>kapalı</span>"),
+    "mcp_none": ("Not registered in <code>{}</code>. Ticking the box registers it.",
+                 "<code>{}</code> içinde kayıtlı değil. Kutuyu işaretlersen kaydedilir."),
+    "mcp_noconf": ("Hermes config not found (<code>{}</code>).", "Hermes ayar dosyası bulunamadı (<code>{}</code>)."),
+    "mcp_note": ("Lets Hermes use Modyukle's tools (upload, changelog, README…). Takes effect in a new Hermes "
+                 "session or after <code>/reload-mcp</code>.",
+                 "Hermes'in Modyukle araçlarını (yükleme, changelog, README…) kullanmasını sağlar. Yeni Hermes "
+                 "oturumunda ya da <code>/reload-mcp</code> sonrası geçerli olur."),
     "save": ("Save", "Kaydet"),
     "cancel": ("Cancel", "Vazgeç"),
     "not_now": ("Not now", "Şimdi değil"),
@@ -216,6 +229,96 @@ def tokenlari_tamamla(env):
 
 def maske(deger):
     return T("saved_key", deger[-4:]) if len(deger) > 8 else (T("saved_key_short") if deger else T("not_set"))
+
+
+# ---------- Hermes MCP kaydı (~/.hermes/config.yaml → mcp_servers.modyukle) ----------
+MCP_AD = "modyukle"
+
+
+def hermes_ayar_yolu():
+    return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes") / "config.yaml"
+
+
+def _mcp_bloklari(satirlar):
+    """(mcp_servers satırı, bitiş, alt girinti, modyukle satırı, modyukle bitişi) — yoksa None'lar."""
+    ms = next((i for i, s in enumerate(satirlar) if re.match(r"mcp_servers:\s*(#.*)?$", s)), None)
+    if ms is None:
+        return None, None, None, None, None
+    son = len(satirlar)
+    for i in range(ms + 1, len(satirlar)):
+        if satirlar[i].strip() and not satirlar[i][0].isspace() and not satirlar[i].lstrip().startswith("#"):
+            son = i
+            break
+    girinti = next((len(s) - len(s.lstrip()) for s in satirlar[ms + 1:son] if s.strip()), 2)
+    md = next((i for i in range(ms + 1, son)
+               if re.match(rf" {{{girinti}}}{MCP_AD}:\s*(#.*)?$", satirlar[i])), None)
+    md_son = None
+    if md is not None:
+        md_son = son
+        for i in range(md + 1, son):
+            s = satirlar[i]
+            if s.strip() and len(s) - len(s.lstrip()) <= girinti:
+                md_son = i
+                break
+    return ms, son, girinti, md, md_son
+
+
+def mcp_durumu():
+    """'yok-ayar', 'kayitsiz', 'acik' ya da 'kapali'."""
+    yol = hermes_ayar_yolu()
+    if not yol.is_file():
+        return "yok-ayar"
+    satirlar = yol.read_text(encoding="utf-8").splitlines()
+    _, _, girinti, md, md_son = _mcp_bloklari(satirlar)
+    if md is None:
+        return "kayitsiz"
+    for s in satirlar[md + 1:md_son]:
+        m = re.match(r"\s+enabled:\s*(\S+)", s)
+        if m and len(s) - len(s.lstrip()) > girinti:
+            return "kapali" if m.group(1).lower() in ("false", "no", "off", "0") else "acik"
+    return "acik"  # enabled yazmıyorsa Hermes açık sayar
+
+
+def mcp_ayarla(acik):
+    """Yalnızca ilgili satırları değiştirir; dosyanın geri kalanına (yorumlar, sıra) dokunmaz."""
+    yol = hermes_ayar_yolu()
+    eski = yol.read_text(encoding="utf-8")
+    satirlar = eski.splitlines()
+    deger = "true" if acik else "false"
+    ms, son, girinti, md, md_son = _mcp_bloklari(satirlar)
+    if md is None:
+        if not acik:
+            return
+        g = " " * (girinti or 2)
+        blok = [f"{g}{MCP_AD}:", f"{g}  command: {sys.executable if Path(sys.executable).name.startswith('python') else '/usr/bin/python3'}",
+                f"{g}  args:", f"{g}    - {DIZIN / 'modyukle_mcp.py'}", f"{g}  enabled: true", f"{g}  timeout: 1800"]
+        if ms is None:
+            satirlar += ["mcp_servers:"] + blok
+        else:
+            satirlar[son:son] = blok
+    else:
+        alt = " " * (girinti + 2)
+        for i in range(md + 1, md_son):
+            if re.match(r"\s+enabled:", satirlar[i]) and len(satirlar[i]) - len(satirlar[i].lstrip()) > girinti:
+                alt = satirlar[i][:len(satirlar[i]) - len(satirlar[i].lstrip())]
+                satirlar[i] = f"{alt}enabled: {deger}"
+                break
+        else:
+            ilk = next((s for s in satirlar[md + 1:md_son] if s.strip()), None)
+            if ilk:
+                alt = ilk[:len(ilk) - len(ilk.lstrip())]
+            satirlar.insert(md + 1, f"{alt}enabled: {deger}")
+    yeni = "\n".join(satirlar) + ("\n" if eski.endswith("\n") or not eski else "")
+    try:  # PyYAML varsa sonucu doğrula; bozulursa yazma
+        import yaml
+        sonuc = (yaml.safe_load(yeni) or {}).get("mcp_servers", {}).get(MCP_AD, {})
+        if bool(sonuc.get("enabled", True)) != acik:
+            raise RuntimeError("config.yaml doğrulanamadı")
+    except ImportError:
+        pass
+    gecici = yol.with_suffix(".yaml.modyukle-tmp")
+    gecici.write_text(yeni, encoding="utf-8")
+    os.replace(gecici, yol)
 
 
 class GhGirisPenceresi(QDialog):
@@ -313,6 +416,23 @@ class AyarPenceresi(QDialog):
         not_.setWordWrap(True)
         df.addRow("", not_)
         gl.addWidget(dil_kutu)
+
+        mcp_kutu = QGroupBox(T("mcp_group"))
+        ml = QVBoxLayout(mcp_kutu)
+        self.mcp_ilk = mcp_durumu()
+        yol = html.escape(str(hermes_ayar_yolu()).replace(str(Path.home()), "~"))
+        mcp_etiket = QLabel(T({"acik": "mcp_on", "kapali": "mcp_off", "kayitsiz": "mcp_none",
+                               "yok-ayar": "mcp_noconf"}[self.mcp_ilk], yol))
+        mcp_etiket.setWordWrap(True)
+        self.mcp = QCheckBox(T("mcp_enable"))
+        self.mcp.setChecked(self.mcp_ilk == "acik")
+        self.mcp.setEnabled(self.mcp_ilk != "yok-ayar")
+        mcp_not = QLabel(T("mcp_note"))
+        mcp_not.setWordWrap(True)
+        ml.addWidget(self.mcp)
+        ml.addWidget(mcp_etiket)
+        ml.addWidget(mcp_not)
+        gl.addWidget(mcp_kutu)
         gl.addStretch()
         self.sekmeler.addTab(genel, T("tab_general"))
 
@@ -421,6 +541,8 @@ class AyarPenceresi(QDialog):
                     anahtar_yaz(ad, yeni)
                 elif ad in self.silinecek and self.silinecek[ad].isChecked():
                     anahtar_yaz(ad, "")
+            if self.mcp.isEnabled() and self.mcp.isChecked() != (self.mcp_ilk == "acik"):
+                mcp_ayarla(self.mcp.isChecked())
         except Exception as ex:
             return QMessageBox.critical(self, T("set_title"), T("save_fail", ex))
         self.secilen_dil = self.dil.currentData()
